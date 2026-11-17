@@ -1952,6 +1952,9 @@ struct TileStrip: View {
     static let visible = 4
     static let tileWidth: CGFloat = 64
     static let fade: CGFloat = 18
+    /// Scroll snapping and the panel's open animation can leave the row a point or two off its end,
+    /// so a fade only shows once there's clearly more to see on that side.
+    static let edgeSlack: CGFloat = 4
 
     var body: some View {
         // Every Codex and Cursor account gets a tile, with "–" bars when its usage can't be read.
@@ -1970,7 +1973,7 @@ struct TileStrip: View {
                 AddTile(store: store).frame(width: Self.tileWidth * m.scale)
             }
             if full > height + 1 {
-                let topFade = offset < -1, bottomFade = offset + contentWidth > height + 1
+                let topFade = offset < -Self.edgeSlack, bottomFade = offset + contentWidth > height + Self.edgeSlack
                 ScrollView(.vertical, showsIndicators: false) {
                     column.scrollTargetLayout()
                         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("tileColumn")) }) {
@@ -2002,7 +2005,7 @@ struct TileStrip: View {
             AddTile(store: store)
         }
         if overflows {
-            let leftFade = offset < -1, rightFade = offset + contentWidth > width + 1
+            let leftFade = offset < -Self.edgeSlack, rightFade = offset + contentWidth > width + Self.edgeSlack
             ScrollView(.horizontal, showsIndicators: false) {
                 tiles.scrollTargetLayout()
                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("tileRow")) }) {
