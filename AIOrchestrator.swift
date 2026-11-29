@@ -786,7 +786,20 @@ final class UsageFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindow
 
     private var ready = false
     private var pending: [() -> Void] = []
-    private var importedThisRun = false
+    /// The view's own cookies from before an app-cookie import, put back if the imported session is refused.
+    private var restoreIfRefused: [HTTPCookie]?
+    /// Each message once until the next change of state (a success clears it), so the 5-minute retries don't fill the log.
+    private var loggedSinceChange: Set<String> = []
+    private func authLog(_ msg: String) {
+        if msg == "ok" {
+            guard !loggedSinceChange.contains("ok") else { return }
+            loggedSinceChange = ["ok"]
+        } else {
+            loggedSinceChange.remove("ok")
+            guard loggedSinceChange.insert(msg).inserted else { return }
+        }
+        Self.log(account.slug, msg)
+    }
     private var signInWindow: NSWindow?
 
     init(account: Account, storeID: UUID) {
@@ -800,29 +813,62 @@ final class UsageFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindow
         webView.uiDelegate = self
     }
 
+    /// Reads usage with the session this view already holds first. The Claude app's cookies are copied in
+    /// only when that session is refused, and put back if they're refused too, so a working sign-in
+    /// (e.g. one made by hand in the Connect window) is never overwritten by a stale cookie from the app.
     func refresh() {
         if Demo.on { handle(Demo.claudeJSON(account.slug), allowRetry: false); return }
-        if !importedThisRun {
-            importedThisRun = true
-            importCookies { [weak self] in self?.runFetch(allowRetry: true) }
-        } else {
-            runFetch(allowRetry: true)
+        runFetch(allowRetry: true)
+    }
+
+    private var claudeCookieStore: WKHTTPCookieStore { webView.configuration.websiteDataStore.httpCookieStore }
+
+    private func claudeCookies(_ done: @escaping ([HTTPCookie]) -> Void) {
+        claudeCookieStore.getAllCookies { all in
+            done(all.filter { $0.domain.lowercased().hasSuffix("claude.ai") })
         }
     }
 
-    private func importCookies(_ done: @escaping () -> Void) {
+    /// Swaps the view's claude.ai cookies for `cookies` (old ones removed first, so no two sessionKeys coexist).
+    private func replaceClaudeCookies(with cookies: [HTTPCookie], _ done: @escaping () -> Void) {
+        let store = claudeCookieStore
+        claudeCookies { old in
+            let group = DispatchGroup()
+            for c in old { group.enter(); store.delete(c) { group.leave() } }
+            group.notify(queue: .main) {
+                let g2 = DispatchGroup()
+                for c in cookies { g2.enter(); store.setCookie(c) { g2.leave() } }
+                g2.notify(queue: .main, execute: done)
+            }
+        }
+    }
+
+    /// Copies the Claude app profile's claude.ai cookies in. Hands back the cookies that were there before,
+    /// or nil when the app has no usable session (then nothing is changed).
+    private func importCookies(_ done: @escaping ([HTTPCookie]?) -> Void) {
         let profile = account.profileURL
         CookieImporter.queue.async {
             let cookies = CookieImporter.cookies(profile: profile)
             DispatchQueue.main.async {
-                let store = self.webView.configuration.websiteDataStore.httpCookieStore
-                let group = DispatchGroup()
-                for c in cookies {
-                    group.enter()
-                    store.setCookie(c) { group.leave() }
+                guard !cookies.isEmpty else { Self.log(self.account.slug, "app profile has no usable session"); done(nil); return }
+                self.claudeCookies { previous in
+                    self.replaceClaudeCookies(with: cookies) { done(previous) }
                 }
-                group.notify(queue: .main, execute: done)
             }
+        }
+    }
+
+    /// One line per sign-in event (never cookie values) in ~/Library/Caches/local.ai-orchestrator/usage-auth.log.
+    static func log(_ slug: String, _ msg: String) {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("local.ai-orchestrator")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("usage-auth.log")
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(slug): \(msg)\n"
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+        } else {
+            try? Data(line.utf8).write(to: url)
         }
     }
 
@@ -839,18 +885,21 @@ final class UsageFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindow
     const get = async (p) => {
       const r = await fetch(p, { credentials: 'include', headers: { 'accept': 'application/json' } });
       let body = null;
+      const json = (r.headers.get('content-type') || '').includes('json');
       try { body = r.ok ? await r.json() : null; } catch (e) {}
-      return { status: r.status, body };
+      // A 403 page that isn't JSON is Cloudflare or a block page, not a signed-out answer.
+      return { status: r.status, body, auth: r.status === 401 || (r.status === 403 && json) };
     };
     const o = await get('/api/organizations');
-    if (o.status === 401 || o.status === 403) return JSON.stringify({ status: 'signin' });
+    if (o.auth) return JSON.stringify({ status: 'signin' });
+    if (o.status === 403) return JSON.stringify({ status: 'error', message: 'claude.ai blocked the check (HTTP 403)' });
     if (!Array.isArray(o.body) || o.body.length === 0) return JSON.stringify({ status: 'error', message: 'HTTP ' + o.status });
     const has = (x, c) => Array.isArray(x.capabilities) && x.capabilities.includes(c);
     const org = o.body.find(x => has(x, 'claude_max')) || o.body.find(x => has(x, 'claude_pro')) || o.body.find(x => has(x, 'chat')) || o.body[0];
     const u = await get('/api/organizations/' + org.uuid + '/usage');
     let email = null;
     try { const a = await get('/api/account'); email = a.body && (a.body.email_address || a.body.email) || null; } catch (e) {}
-    if (!u.body) return JSON.stringify({ status: (u.status === 401 || u.status === 403) ? 'signin' : 'error', message: 'HTTP ' + u.status });
+    if (!u.body) return JSON.stringify({ status: u.auth ? 'signin' : 'error', message: 'HTTP ' + u.status });
     let prepaid = null;
     try { prepaid = (await get('/api/organizations/' + org.uuid + '/prepaid/credits')).body; } catch (e) {}
     const orgInfo = { rate_limit_tier: org.rate_limit_tier || null, billing_type: org.billing_type || null,
@@ -897,17 +946,32 @@ final class UsageFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindow
             info.renews = sub.flatMap(Self.renewalDate)
             sub?["payment_method"] = nil     // card brand/last 4: not needed, not kept
             Self.saveRaw(["usage": u, "prepaid": obj["prepaid"] ?? NSNull(), "org": org, "subscription": sub ?? NSNull()], slug: account.slug)
+            if restoreIfRefused != nil { authLog("signed in with the Claude app's session") }
+            restoreIfRefused = nil
+            authLog("ok")
             onUpdate(info)
             connectSucceeded(info.email)
             if info.renews == nil { scrapeRenewalIfDue() }
         case "signin":
             if connectMode { connectChecking = false; return }
             if allowRetry {
-                importCookies { [weak self] in self?.runFetch(allowRetry: false) }
+                authLog("view's session refused; trying the Claude app's sign-in")
+                importCookies { [weak self] previous in
+                    guard let self else { return }
+                    guard let previous else { self.onUpdate(UsageInfo(state: .needsSignIn)); return }
+                    self.restoreIfRefused = previous
+                    self.runFetch(allowRetry: false)
+                }
             } else {
+                if let previous = restoreIfRefused {
+                    restoreIfRefused = nil
+                    authLog("Claude app's sign-in refused too; kept the view's own cookies")
+                    replaceClaudeCookies(with: previous) {}
+                }
                 onUpdate(UsageInfo(state: .needsSignIn))
             }
         default:
+            authLog("error: \(obj["message"] as? String ?? "unknown")")
             onUpdate(UsageInfo(state: .error(obj["message"] as? String ?? "Error")))
             connectReadFailed(obj["message"] as? String ?? "error")
         }
@@ -1117,7 +1181,15 @@ final class UsageFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindow
     /// Burn Rate never clicks anything on these pages: upgrades, funds and cancels are the user's own clicks.
     func showBilling(_ url: URL, title: String) {
         if signInWindow == nil {
-            importCookies { [weak self] in self?.showPage(url, title: title, billing: true) }
+            // Borrow the Claude app's cookies only when this view has no session of its own.
+            claudeCookies { [weak self] mine in
+                guard let self else { return }
+                if mine.contains(where: { $0.name == "sessionKey" }) {
+                    self.showPage(url, title: title, billing: true)
+                } else {
+                    self.importCookies { [weak self] _ in self?.showPage(url, title: title, billing: true) }
+                }
+            }
         } else {
             showPage(url, title: title, billing: true)
         }
@@ -1256,11 +1328,39 @@ final class UsageFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindow
         onUpdate(UsageInfo(state: .error("Offline")))
     }
 
-    // Keep sign-in popups (e.g. Google) inside the same view.
+    // Sign-in popups (Google, Apple) open as a real child window. They talk back to claude.ai through
+    // window.opener, so loading them in the same view (the old way) left a blank page and no sign-in.
+    private var popups: [(window: NSWindow, view: WKWebView)] = []
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        webView.load(navigationAction.request)
-        return nil
+        let w = (windowFeatures.width?.doubleValue).map { max($0, 420) } ?? 500
+        let h = (windowFeatures.height?.doubleValue).map { max($0, 560) } ?? 680
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: w, height: h), configuration: configuration)
+        view.customUserAgent = webView.customUserAgent
+        view.uiDelegate = self
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: w, height: h),
+                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        win.title = "Sign in — \(account.name)"
+        win.isReleasedWhenClosed = false
+        win.contentView = view
+        if let parent = signInWindow {
+            win.setFrameTopLeftPoint(NSPoint(x: parent.frame.minX + 40, y: parent.frame.maxY - 40))
+        } else { win.center() }
+        popups.append((win, view))
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: win, queue: .main) { [weak self] _ in
+            self?.popups.removeAll { $0.window === win }
+        }
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        return view
+    }
+
+    /// The popup closed itself (window.close() after the provider hands the sign-in back).
+    func webViewDidClose(_ webView: WKWebView) {
+        guard let p = popups.first(where: { $0.view === webView }) else { return }
+        p.window.close()
+        checkConnected()
     }
 }
 
@@ -11512,6 +11612,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, let what = note.object as? String else { return }
             if what == "plans" { ReportNav.open("money", store: self.store); return }
             if what == "panel" { self.menuBar.open(); return }
+            // "connect:<slug>": opens that account's Connect usage window (same as right-click › Connect usage).
+            if what.hasPrefix("connect:"), let a = self.store.accounts.first(where: { $0.slug == String(what.dropFirst(8)) }) {
+                NSApp.activate(ignoringOtherApps: true); self.store.connectUsage(a); return
+            }
             if what == "requests" { OrchestratorWindow.show(view: "board"); return }
             if what == "close" { OneWindow.close(); return }
             if what.hasPrefix("thread:") { OrchestratorWindow.show(thread: String(what.dropFirst(7))); return }
