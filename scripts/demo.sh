@@ -23,7 +23,7 @@ mkdir -p "$DEMO_HOME/Library/Application Support/Claude" \
 
 echo "Building the demo (a few minutes)…"
 swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14.0" -o "$APP/Contents/MacOS/AIOrchestrator" \
-  AIOrchestrator.swift Orchestrator.swift T3.swift Board.swift Hub.swift OneWindow.swift
+  AIOrchestrator.swift Orchestrator.swift T3.swift Board.swift Hub.swift OneWindow.swift Workspace.swift
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

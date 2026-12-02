@@ -15,7 +15,7 @@ cd "$(dirname "$0")"
 BUNDLE_ID="local.ai-orchestrator"
 APP="${AIO_APP_PATH:-$HOME/Applications/AI Orchestrator.app}"
 EXE="AIOrchestrator"
-SOURCES=(AIOrchestrator.swift Orchestrator.swift T3.swift Board.swift Hub.swift OneWindow.swift)
+SOURCES=(AIOrchestrator.swift Orchestrator.swift T3.swift Board.swift Hub.swift OneWindow.swift Workspace.swift)
 
 echo ""
 echo "  AI Orchestrator installer"
@@ -58,7 +58,10 @@ swiftc -O -parse-as-library \
   -o "$BUILD/$EXE" "${SOURCES[@]}"
 
 echo "  Drawing the app icon…"
-if [[ -f make-icon.swift ]] && swift make-icon.swift "$BUILD/AppIcon.iconset" >/dev/null 2>&1; then
+if [[ -d icon/AppIcon.iconset ]]; then
+  # The designed icon: one hub fanning out to linked nodes.
+  iconutil -c icns icon/AppIcon.iconset -o "$BUILD/AppIcon.icns" 2>/dev/null || true
+elif [[ -f make-icon.swift ]] && swift make-icon.swift "$BUILD/AppIcon.iconset" >/dev/null 2>&1; then
   iconutil -c icns "$BUILD/AppIcon.iconset" -o "$BUILD/AppIcon.icns" 2>/dev/null || true
 fi
 

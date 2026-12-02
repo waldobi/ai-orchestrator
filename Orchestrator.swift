@@ -1047,7 +1047,7 @@ extension OrchEngine {
     /// Starts the Hub (T3 streams) and the data-folder watch that picks up phone requests as they land.
     func startInbox() {
         writeState()
-        MainActor.assumeIsolated { Hub.shared.start() }
+        MainActor.assumeIsolated { Hub.shared.start(); Workspace.shared.start() }
     }
 
     func readInbox() {

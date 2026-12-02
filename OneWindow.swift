@@ -13,16 +13,38 @@ import AppKit
 enum OneSelection: Hashable {
     case run(UUID)
     case thread(String)
+    case session(String)
 }
 
 /// A row in the sidebar: one request (its Plan, Build and Review threads together) or one thread T3 started.
 enum OneItem: Identifiable {
     case run(OrchRun)
     case thread(BoardRow)
-    var id: String { switch self { case .run(let r): return "run:" + r.id.uuidString; case .thread(let t): return "t:" + t.id } }
-    var selection: OneSelection { switch self { case .run(let r): return .run(r.id); case .thread(let t): return .thread(t.id) } }
+    case session(LocalSession)   // a Claude Code tab session or a Codex thread (Workspace.swift)
+    case pull(GHPull)            // an open pull request; opens on GitHub
+    var id: String {
+        switch self {
+        case .run(let r): return "run:" + r.id.uuidString
+        case .thread(let t): return "t:" + t.id
+        case .session(let s): return "s:" + s.id
+        case .pull(let p): return "pr:" + p.url
+        }
+    }
+    var selection: OneSelection {
+        switch self {
+        case .run(let r): return .run(r.id)
+        case .thread(let t): return .thread(t.id)
+        case .session(let s): return .session(s.id)
+        case .pull(let p): return .session("pr:" + p.url)
+        }
+    }
     var updated: Date {
-        switch self { case .run(let r): return r.ended ?? r.started; case .thread(let t): return t.updated ?? .distantPast }
+        switch self {
+        case .run(let r): return r.ended ?? r.started
+        case .thread(let t): return t.updated ?? .distantPast
+        case .session(let s): return s.updated
+        case .pull(let p): return p.updated ?? .distantPast
+        }
     }
 }
 
@@ -40,6 +62,9 @@ final class OneModel: ObservableObject {
                 if let pid = T3Board.shared.rows.first(where: { $0.id == tid })?.projectId {
                     folder = Hub.shared.projects.first { $0.t3Id == pid }?.path
                 }
+            case .session(let sid):
+                folder = Workspace.shared.sessions.first { $0.id == sid }.map { Scan.stripWorktree($0.folder) }
+                if let f = folder, !FileManager.default.fileExists(atPath: f) { folder = nil }
             }
             if let folder, !folder.isEmpty, folder != composerFolder { composerFolder = folder }
         }
@@ -162,6 +187,7 @@ struct OneRoot: View {
 
 private struct OneSidebar: View {
     @ObservedObject private var model = OneModel.shared
+    @ObservedObject private var ws = Workspace.shared
     @ObservedObject private var board = T3Board.shared
     @ObservedObject private var engine = OrchEngine.shared
     @ObservedObject private var hub = Hub.shared
@@ -172,16 +198,29 @@ private struct OneSidebar: View {
         switch i {
         case .run(let r): return r.request.lowercased().contains(q)
         case .thread(let t): return t.title.lowercased().contains(q) || t.project.lowercased().contains(q)
+        case .session(let s): return s.title.lowercased().contains(q) || s.folder.lowercased().contains(q) || s.detail.lowercased().contains(q)
+        case .pull(let p): return p.title.lowercased().contains(q) || p.repo.contains(q)
         }
     }
 
     var body: some View {
+        // Claude sessions that stopped on you (or finished and want a look) in the last 7 days join the Inbox.
+        let recent = ws.sessions.filter { $0.updated > Date().addingTimeInterval(-7 * 86_400) }
         let inbox: [(String, [OneItem])] = [
-            ("Needs you", model.items(board.rows.filter { $0.group == .needsYou }, runs: [])),
+            ("Needs you", (model.items(board.rows.filter { $0.group == .needsYou }, runs: []) + recent.filter { $0.status == "blocked" }.map { OneItem.session($0) })
+                .sorted { $0.updated > $1.updated }),
+            ("Ready for review", recent.filter { $0.status == "review_ready" }.map { OneItem.session($0) }),
             ("Running", model.items(board.rows.filter { $0.group == .running }, runs: engine.runs.filter { $0.status == .running && $0.steps.allSatisfy { $0.threadId == nil } })),
             ("Waiting for room", engine.queue.map { OneItem.run($0) }),
             ("Failed", model.items(board.rows.filter { $0.group == .failed }, runs: [])),
         ]
+        let all = ws.projects(hub: hub.projects)
+        let cutoff = Date().addingTimeInterval(-T3Board.days * 86_400)
+        let real = all.filter { !$0.isTest }
+        let active = real.filter { $0.last > cutoff }
+        let quiet = real.filter { $0.last <= cutoff }
+        let tests = all.filter(\.isTest)
+        let remoteOnly = ws.remoteOnly(all)
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.system(size: 11))
@@ -196,27 +235,32 @@ private struct OneSidebar: View {
                     ForEach(inbox, id: \.0) { title, items in
                         let shown = items.filter(matches)
                         group(title, count: shown.count, key: "inbox:" + title) {
-                            ForEach(shown) { SideRow(item: $0) }
+                            ForEach(shown.prefix(15)) { SideRow(item: $0) }
+                            if shown.count > 15 { more(shown.count - 15) }
                         }
                     }
-                    Text("Projects").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).padding(.top, 10)
-                    ForEach(hub.projects) { p in
-                        let items = projectItems(p).filter(matches)
-                        if model.search.isEmpty || !items.isEmpty {
-                            group(p.name, count: items.count, key: "p:" + p.id, startCollapsed: items.isEmpty) {
-                                ForEach(items.prefix(12)) { SideRow(item: $0) }
-                                if items.isEmpty { Text("No threads in the last 14 days").font(Theme.caption).foregroundStyle(.secondary).padding(.leading, 18) }
-                            }
-                            .contextMenu {
-                                Button("New request here") { model.composerFolder = p.path; engine.allow(p.path) }
-                                Menu("Pin to account") {
-                                    ForEach(engine.targets) { t in
-                                        Button((Router.pin(p.path) == t.id ? "✓ " : "") + t.label) { Router.setPin(p.path, t.id) }
-                                    }
-                                    if Router.pin(p.path) != nil { Divider(); Button("Unpin") { Router.setPin(p.path, nil) } }
-                                }
-                                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p.path)]) }
-                            }
+                    HStack {
+                        Text("Projects").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                        Spacer()
+                        Button { ws.refresh(github: true) } label: { Image(systemName: "arrow.clockwise").font(.system(size: 10)) }
+                            .buttonStyle(.plain).foregroundStyle(.secondary).help("Check GitHub and sessions again")
+                    }
+                    .padding(.top, 10)
+                    if !ws.ghNote.isEmpty { Text(ws.ghNote).font(Theme.caption).foregroundStyle(.secondary) }
+                    ForEach(active) { projectGroup($0) }
+                    if !quiet.isEmpty {
+                        group("Quiet for 14 days", count: quiet.count, key: "sec:quiet", startCollapsed: model.search.isEmpty) {
+                            ForEach(quiet) { projectGroup($0) }.padding(.leading, 10)
+                        }
+                    }
+                    if !remoteOnly.isEmpty && model.search.isEmpty {
+                        group("On GitHub, not on this Mac", count: remoteOnly.count, key: "sec:remote", startCollapsed: true) {
+                            ForEach(remoteOnly, id: \.key) { r in remoteRow(r) }
+                        }
+                    }
+                    if !tests.isEmpty {
+                        group("Test folders", count: tests.count, key: "sec:tests", startCollapsed: true) {
+                            ForEach(tests) { projectGroup($0) }.padding(.leading, 10)
                         }
                     }
                     if !model.older.isEmpty {
@@ -251,6 +295,62 @@ private struct OneSidebar: View {
         return model.items(rows, runs: runs).sorted { $0.updated > $1.updated }
     }
 
+    private func more(_ n: Int) -> some View {
+        Text("\(n) more · search to find them").font(Theme.caption).foregroundStyle(.secondary).padding(.leading, 18).padding(.vertical, 2)
+    }
+
+    /// Sessions, T3 threads and requests newest first, then open pull requests.
+    private func wsItems(_ p: WSProject) -> [OneItem] {
+        let work = (p.hub.flatMap { projectItems($0) } + p.sessions.map { OneItem.session($0) }).sorted { $0.updated > $1.updated }
+        return work + p.pulls.map { OneItem.pull($0) }
+    }
+
+    @ViewBuilder private func projectGroup(_ p: WSProject) -> some View {
+        let q = model.search.trimmingCharacters(in: .whitespaces).lowercased()
+        let items = wsItems(p).filter(matches)
+        if q.isEmpty || !items.isEmpty || p.name.lowercased().contains(q) {
+            group(p.name, count: items.count, key: "p:" + p.id, startCollapsed: q.isEmpty) {
+                ForEach(items.prefix(12)) { SideRow(item: $0) }
+                if items.count > 12 { more(items.count - 12) }
+                if items.isEmpty {
+                    Text(p.path == nil ? "Not cloned on this Mac" : "No threads in the last 14 days").font(Theme.caption).foregroundStyle(.secondary).padding(.leading, 18)
+                }
+            }
+            .contextMenu {
+                if let path = p.path {
+                    Button("New request here") { model.composerFolder = path; engine.allow(path) }
+                    Menu("Pin to account") {
+                        ForEach(engine.targets) { t in
+                            Button((Router.pin(path) == t.id ? "✓ " : "") + t.label) { Router.setPin(path, t.id) }
+                        }
+                        if Router.pin(path) != nil { Divider(); Button("Unpin") { Router.setPin(path, nil) } }
+                    }
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+                }
+                if let r = p.repo, let u = URL(string: r.url) {
+                    Button("Open on GitHub") { NSWorkspace.shared.open(u) }
+                    if let pu = URL(string: r.url + "/pulls") { Button("Pull requests on GitHub") { NSWorkspace.shared.open(pu) } }
+                }
+            }
+        }
+    }
+
+    private func remoteRow(_ r: GHRepo) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(r.name).font(.system(size: 12)).lineLimit(1)
+                Text([r.isPrivate ? "Private" : "Public", r.fork ? "fork" : "", r.pushed.map { "pushed " + $0.formatted(.relative(presentation: .named)) } ?? ""]
+                    .filter { !$0.isEmpty }.joined(separator: " · ")).font(Theme.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if ws.cloning.contains(r.key) { ProgressView().controlSize(.mini) }
+            else { Button("Clone") { ws.clone(r) }.controlSize(.mini).help("Clone into ~/Github/\(r.name)") }
+            Button { if let u = URL(string: r.url) { NSWorkspace.shared.open(u) } } label: { Image(systemName: "arrow.up.right.square") }
+                .buttonStyle(.plain).foregroundStyle(.secondary).help("Open on GitHub")
+        }
+        .padding(.vertical, 3).padding(.leading, 14).padding(.trailing, 4)
+    }
+
     @ViewBuilder private func group<C: View>(_ title: String, count: Int, key: String, startCollapsed: Bool = false, @ViewBuilder content: () -> C) -> some View {
         let isCollapsed = model.collapsed.contains(key) != startCollapsed
         Button {
@@ -275,7 +375,9 @@ private struct SideRow: View {
 
     var body: some View {
         let selected = model.selection == item.selection
-        Button { model.selection = item.selection } label: {
+        Button {
+            if case .pull(let p) = item, let u = URL(string: p.url) { NSWorkspace.shared.open(u) } else { model.selection = item.selection }
+        } label: {
             HStack(alignment: .top, spacing: 6) {
                 dot.frame(width: 10, height: 14)
                 VStack(alignment: .leading, spacing: 1) {
@@ -293,7 +395,12 @@ private struct SideRow: View {
     }
 
     private var title: String {
-        switch item { case .run(let r): return r.title; case .thread(let t): return t.title }
+        switch item {
+        case .run(let r): return r.title
+        case .thread(let t): return t.title
+        case .session(let s): return s.title
+        case .pull(let p): return "#\(p.number) \(p.title)"
+        }
     }
 
     private var subtitle: String {
@@ -303,11 +410,16 @@ private struct SideRow: View {
             return steps.isEmpty ? r.status.title : steps
         case .thread(let t):
             return [t.account, t.why.isEmpty ? t.status : t.why].joined(separator: " · ")
+        case .session(let s):
+            return [s.account, s.statusText, s.updated.formatted(.relative(presentation: .named))].filter { !$0.isEmpty }.joined(separator: " · ")
+        case .pull(let p):
+            return ["Pull request", p.draft ? "draft" : "open", p.updated?.formatted(.relative(presentation: .named)) ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
         }
     }
 
     /// Why it's where it is: the router's reason for the main step, or what it's waiting for.
     private var reason: String? {
+        if case .session(let s) = item, !s.detail.isEmpty, s.status != "completed" { return s.detail }
         guard case .run(let r) = item else { return nil }
         if r.status == .waiting, !r.message.isEmpty { return r.message }
         let main = r.steps.first { $0.name == "Build" || $0.name == "Run" } ?? r.steps.first
@@ -324,6 +436,11 @@ private struct SideRow: View {
             if r.status == .running { ProgressView().controlSize(.mini).scaleEffect(0.7) } else { Circle().fill(r.status.color).frame(width: 6, height: 6) }
         case .thread(let t):
             if t.group == .running { ProgressView().controlSize(.mini).scaleEffect(0.7) } else { Circle().fill(t.group.color).frame(width: 6, height: 6) }
+        case .session(let s):
+            Circle().fill(s.status == "blocked" ? BoardGroup.needsYou.color : s.status == "review_ready" ? Theme.ok : Color.secondary.opacity(0.5))
+                .frame(width: 6, height: 6)
+        case .pull:
+            Image(systemName: "arrow.triangle.pull").font(.system(size: 8)).foregroundStyle(.secondary)
         }
     }
 }
@@ -332,6 +449,7 @@ private struct SideRow: View {
 
 private struct OneMiddle: View {
     @ObservedObject private var model = OneModel.shared
+    @ObservedObject private var ws = Workspace.shared
     @ObservedObject private var engine = OrchEngine.shared
     @ObservedObject private var board = T3Board.shared
 
@@ -341,6 +459,8 @@ private struct OneMiddle: View {
             if let r = engine.runs.first(where: { $0.id == id }) ?? engine.queue.first(where: { $0.id == id }) { RunPane(run: r).id(id) } else { empty }
         case .thread(let id):
             ThreadPane(threadId: id).id(id)
+        case .session(let id):
+            if let s = ws.sessions.first(where: { $0.id == id }) { SessionPane(session: s).id(id) } else { empty }
         case nil:
             empty
         }
@@ -672,6 +792,7 @@ private struct OneDiffPanel: View {
             } else { source = "" }
         case .thread(let id):
             await t3Diff(id)
+        case .session: source = ""
         case nil: break
         }
     }
@@ -866,6 +987,7 @@ private struct Palette: View {
             out.append(Entry(id: "n:" + p.id, title: "New request in \(p.name)", kind: "Request") { model.composerFolder = p.path; engine.allow(p.path) })
         }
         for r in board.rows { out.append(Entry(id: "t:" + r.id, title: r.title, kind: r.project) { OneWindow.show(thread: r.id) }) }
+        for s in Workspace.shared.sessions.prefix(200) { out.append(Entry(id: "s:" + s.id, title: s.title, kind: s.account + " · " + URL(fileURLWithPath: Scan.stripWorktree(s.folder)).lastPathComponent) { model.selection = .session(s.id) }) }
         for r in engine.runs.prefix(60) { out.append(Entry(id: "r:" + r.id.uuidString, title: r.title, kind: "Request · " + URL(fileURLWithPath: r.folder).lastPathComponent) { model.selection = .run(r.id) }) }
         for t in engine.targets {
             out.append(Entry(id: "a:" + t.id, title: "Send to \(t.label)", kind: "Account · " + (t.why ?? t.roomText)) { model.modeRaw = OrchMode.direct.rawValue; model.directTarget = t.id })

@@ -30,3 +30,4 @@ reports/
 
 # macOS
 .DS_Store
+!icon/AppIcon.iconset/

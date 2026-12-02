@@ -1407,7 +1407,10 @@ final class AccountStore: ObservableObject {
         timers.append(Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refreshRunning() })
         timers.append(Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.refreshUsage() })
         // Notes filed on the iPhone (bin/phone-feed /inbox): expenses, plan changes and ideas.
-        timers.append(Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in PhoneInbox.importNew() })
+        timers.append(Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
+            PhoneInbox.importNew()
+            Budget.shared.checkMonthBook() // Also opens the new month when the Mac wakes after midnight.
+        })
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { PhoneInbox.importNew() }
         // The manager's daily brief, when it's turned on. Checked every 10 minutes; runs once a day after the chosen hour.
         timers.append(Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
@@ -3612,11 +3615,8 @@ extension AccountStore {
             return d
         }
         var manager: [String: Any] = ["enabled": Manager.shared.hasKey, "costThisMonth": Manager.shared.costThisMonth]
-        if let b = Manager.shared.latest {
-            manager["date"] = iso.string(from: b.date); manager["model"] = b.model; manager["headline"] = b.headline; manager["brief"] = b.brief
-            manager["budgetMove"] = b.budgetMove; manager["nextActions"] = b.nextActions; manager["promptTips"] = b.promptTips; manager["workflow"] = b.workflow
-            manager["findings"] = b.findings.map { ["session": $0.session, "project": $0.project, "waste": $0.waste, "fix": $0.fix] }
-            manager["cost"] = b.cost
+        if let brief = Manager.shared.latest {
+            manager.merge(brief.sharedStatus(dateFormatter: iso)) { _, new in new }
         }
         let obj: [String: Any] = ["updated": iso.string(from: Date()), "pick": pickID ?? NSNull(), "targets": items,
                                   "footprint": Footprint.json(fp), "plans": PlanStore.shared.json(self),
@@ -4077,11 +4077,26 @@ final class ReportModel: ObservableObject {
     @Published var snapshots: [UsageSnapshot] = []
     @Published var loading = true
     @Published var updating = false
-    @Published var allDays: [DayTokens] = []
-    @Published var codexDays: [DayTokens] = []      // all history, from Codex's database
+    @Published var allDays: [DayTokens] = [] { didSet { scheduleMonths(readingsChanged: true) } }
+    @Published var codexDays: [DayTokens] = [] { didSet { scheduleMonths(readingsChanged: true) } } // all history, from Codex's database
     @Published var pattern: TokenCounter.WorkPattern?
-    @Published var allSnapshots: [UsageSnapshot] = []
+    @Published var allSnapshots: [UsageSnapshot] = [] { didSet { scheduleMonths(readingsChanged: true) } }
     @Published var selectedMonth: Date?
+    @Published var moneyMonth: Date?
+
+    func selectMoneyMonth(_ date: Date) {
+        let calendar = Calendar.current
+        let selection = calendar.isDate(date, equalTo: Date(), toGranularity: .month)
+            ? nil : calendar.dateInterval(of: .month, for: date)?.start
+        if moneyMonth != selection { moneyMonth = selection }
+    }
+
+    func stepMoneyMonth(by offset: Int) {
+        let months = moneyMonths
+        let index = moneyMonth.flatMap { months.firstIndex(of: $0) } ?? 0
+        let next = index + offset
+        if months.indices.contains(next) { selectMoneyMonth(months[next]) }
+    }
     @Published var footprint: Footprint.Summary?
     @Published var fpPeriod: Footprint.Period = .month
     @Published var fpFrom = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
@@ -4099,7 +4114,8 @@ final class ReportModel: ObservableObject {
     }
 
     /// Days in a row (ending today) on which paid extra usage didn't grow, from the snapshots.
-    var leanStreak: (days: Int, tracked: Int) {
+    var leanStreak: (days: Int, tracked: Int) { archive.streak }
+    private static func leanStreak(in allSnapshots: [UsageSnapshot]) -> (days: Int, tracked: Int) {
         let cal = Calendar.current
         var perDay: [Date: [String: Double]] = [:]
         for s in allSnapshots where s.provider == "claude" {
@@ -4121,7 +4137,19 @@ final class ReportModel: ObservableObject {
     let store: AccountStore
     private var reloads = 0
 
-    init(store: AccountStore) { self.store = store; reload(); Spend.shared.refresh() }
+    init(store: AccountStore) {
+        self.store = store
+        let inputs = [
+            Spend.shared.$payments.map { _ in () }.eraseToAnyPublisher(),
+            Spend.shared.$subscriptions.map { _ in () }.eraseToAnyPublisher(),
+            Manager.shared.$runs.map { _ in () }.eraseToAnyPublisher(),
+            Budget.shared.$books.map { _ in () }.eraseToAnyPublisher(),
+            Budget.shared.$revenue.map { _ in () }.eraseToAnyPublisher()
+        ]
+        monthWatcher = Publishers.MergeMany(inputs).receive(on: DispatchQueue.main).sink { [weak self] in self?.scheduleMonths() }
+        reload()
+        Spend.shared.refresh()
+    }
 
     func reload() {
         let accounts = store.accounts
@@ -4223,6 +4251,8 @@ final class ReportModel: ObservableObject {
         var codexThreads = 0
         var payments: Double = 0     // charges from the payments ledger (e.g. OpenAI / ChatGPT)
         var extraBy: [String: Double] = [:]   // Claude extra usage per account name
+        var lastReadingBy: [String: Date] = [:]
+        var apiRecorded = false
         var claudePlans: Double = 0  // entered plans whose name mentions Claude (current month only)
         var claudeCharges: Double = 0 // ledger charges from Anthropic
         var paid: Double { extra + api + plans + payments }
@@ -4232,11 +4262,80 @@ final class ReportModel: ObservableObject {
         var id: Date { month }
     }
 
-    /// Month-by-month history: tokens and API-price value from the saved daily totals (refreshed from
-    /// transcripts), spend from the recorded snapshots (the highest month-to-date figure per account).
-    var months: [MonthRow] { Self.months(allDays: allDays, codexDays: codexDays, snapshots: allSnapshots) }
+    private struct MonthArchive {
+        var usage: [MonthRow] = []
+        var money: [Date: Budget.Standing] = [:]
+        var months: [Date] = [Calendar.current.dateInterval(of: .month, for: Date())!.start]
+        var streak = (days: 0, tracked: 0)
+    }
+    @Published private var archive = MonthArchive()
+    var months: [MonthRow] { archive.usage }
+    var moneyMonths: [Date] { archive.months }
+    func pastStanding(_ month: Date) -> Budget.Standing? { archive.money[month] }
+
+    private var monthWatcher: AnyCancellable?
+    private var monthWork: DispatchWorkItem?
+    private var monthRevision = 0
+    private var readingRevision = 0
+    private let monthQueue = DispatchQueue(label: "burn-rate.report-months", qos: .userInitiated)
+    // Accessed only on monthQueue. Revenue or ledger edits need no new snapshot or transcript scan.
+    private var cachedRevision = -1
+    private var cachedUsage: [Date: MonthRow] = [:]
+    private var cachedStreak = (days: 0, tracked: 0)
+
+    private func scheduleMonths(readingsChanged: Bool = false) {
+        if readingsChanged { readingRevision += 1 }
+        monthRevision += 1
+        monthWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.rebuildMonths() }
+        monthWork = work
+        DispatchQueue.main.async(execute: work)
+    }
+
+    private func rebuildMonths() {
+        let revision = monthRevision, source = readingRevision
+        let days = allDays, codex = codexDays, snapshots = allSnapshots
+        let payments = Spend.shared.payments, plans = Spend.shared.subscriptions, runs = Manager.shared.runs
+        let books = Budget.shared.books, revenue = Budget.shared.revenue
+        let today = Date()
+        monthQueue.async { [weak self] in
+            guard let self else { return }
+            if self.cachedRevision != source {
+                self.cachedUsage = Self.usageMonths(allDays: days, codexDays: codex, snapshots: snapshots)
+                self.cachedStreak = Self.leanStreak(in: snapshots)
+                self.cachedRevision = source
+            }
+            let rows = Self.months(usage: self.cachedUsage, payments: payments, plans: plans, today: today)
+            let cal = Calendar.current
+            let now = cal.dateInterval(of: .month, for: today)!.start
+            let ledger = Dictionary(grouping: payments) { cal.dateInterval(of: .month, for: $0.date)!.start }
+            let manager = Dictionary(grouping: runs) { cal.dateInterval(of: .month, for: $0.date)!.start }
+            var dates = Set(rows.map(\.month)).union(manager.keys)
+            for key in Set(books.keys).union(revenue.keys) {
+                if let date = ProjectScan.date(ofKey: key + "-01") { dates.insert(date) }
+            }
+            let ordered = dates.filter { $0 <= now }.sorted(by: >)
+            var money = [Date: Budget.Standing]()
+            for date in ordered where date < now {
+                let key = Fmt.monthKey(date)
+                money[date] = Budget.closedMonth(date, usage: self.cachedUsage[date], payments: ledger[date] ?? [],
+                                                 managerCost: (manager[date] ?? []).reduce(0) { $0 + $1.cost },
+                                                 book: books[key], revenue: revenue[key])
+            }
+            let result = MonthArchive(usage: rows, money: money, months: ordered, streak: self.cachedStreak)
+            DispatchQueue.main.async {
+                guard revision == self.monthRevision else { return }
+                self.archive = result
+            }
+        }
+    }
 
     static func months(allDays: [DayTokens], codexDays: [DayTokens], snapshots allSnapshots: [UsageSnapshot]) -> [MonthRow] {
+        months(usage: usageMonths(allDays: allDays, codexDays: codexDays, snapshots: allSnapshots),
+               payments: Spend.shared.payments, plans: Spend.shared.subscriptions, today: Date())
+    }
+
+    private static func usageMonths(allDays: [DayTokens], codexDays: [DayTokens], snapshots: [UsageSnapshot]) -> [Date: MonthRow] {
         let cal = Calendar.current
         func monthOf(_ d: Date) -> Date { cal.date(from: cal.dateComponents([.year, .month], from: d)) ?? d }
         var rows: [Date: MonthRow] = [:]
@@ -4260,27 +4359,61 @@ final class ReportModel: ObservableObject {
             for (k, n) in r.stats.byModel { row.tokens.byModel[k, default: 0] += n }
             rows[m] = row
         }
-        var peak: [String: Double] = [:]   // "month|provider|account" → highest month-to-date spend
-        var names: [String: String] = [:]
-        for s in allSnapshots {
-            guard let used = s.extraUsed else { continue }
-            let key = "\(monthOf(s.t).timeIntervalSince1970)|\(s.provider)|\(s.account)"
-            peak[key] = max(peak[key] ?? 0, used)
-            names[key] = s.name
+        addReadings(snapshots, to: &rows, calendar: cal)
+        return rows
+    }
+
+    /// Providers report month-to-date totals. A Claude reading can retain November's closing value
+    /// on December 1 until the billing clock resets; ignore that plateau until the first new reading.
+    static func addReadings(_ snapshots: [UsageSnapshot], to rows: inout [Date: MonthRow], calendar: Calendar = .current) {
+        struct Account: Hashable { let provider: String; let id: String }
+        struct Peak { var amount: Double; var latest: UsageSnapshot }
+        var streams: [Account: [UsageSnapshot]] = [:]
+        var accountsByName: [String: Set<String>] = [:]
+        for snap in snapshots {
+            let month = calendar.dateInterval(of: .month, for: snap.t)!.start
+            if rows[month] == nil { rows[month] = MonthRow(month: month) }
+            guard snap.extraUsed != nil else { continue }
+            if snap.provider == "claude" { accountsByName[snap.name, default: []].insert(snap.account) }
+            else if snap.account != "api" || !["openai", "anthropic"].contains(snap.provider) { continue }
+            streams[Account(provider: snap.provider, id: snap.account), default: []].append(snap)
         }
-        for (key, used) in peak {
-            let parts = key.split(separator: "|")
-            let m = Date(timeIntervalSince1970: Double(parts[0]) ?? 0)
-            var row = rows[m] ?? MonthRow(month: m)
-            if parts[1] == "claude" {
-                row.extra += used
-                row.extraBy[names[key] ?? String(parts[2]), default: 0] += used
-            } else { row.api += used }
-            rows[m] = row
+        for (account, readings) in streams {
+            var peaks: [Date: Peak] = [:]
+            var lastMonth: Date?, lastValue: Double?, carry: Double?
+            for snap in readings.sorted(by: { $0.t < $1.t }) {
+                guard let amount = snap.extraUsed else { continue }
+                let month = calendar.dateInterval(of: .month, for: snap.t)!.start
+                if month != lastMonth {
+                    let previous = calendar.date(byAdding: .month, value: -1, to: month)
+                    carry = account.provider == "claude" && previous == lastMonth ? lastValue : nil
+                }
+                lastMonth = month
+                lastValue = amount
+                if amount > 0, carry == amount, calendar.isDate(month, inSameDayAs: snap.t) { continue }
+                carry = nil
+                peaks[month] = Peak(amount: max(peaks[month]?.amount ?? amount, amount), latest: snap)
+            }
+            for (month, peak) in peaks {
+                if account.provider == "claude" {
+                    let name = peak.latest.name
+                    let label = (accountsByName[name]?.count ?? 0) > 1 ? "\(name) (\(account.id))" : name
+                    rows[month]?.extra += peak.amount
+                    rows[month]?.extraBy[label] = peak.amount
+                    rows[month]?.lastReadingBy[label] = peak.latest.t
+                } else {
+                    rows[month]?.api += peak.amount
+                    rows[month]?.apiRecorded = true
+                }
+            }
         }
-        let plans = Spend.shared.subscriptionTotal
-        for p in Spend.shared.payments {
-            let m = monthOf(p.date)
+    }
+
+    private static func months(usage: [Date: MonthRow], payments: [Spend.Payment], plans: [Subscription], today: Date) -> [MonthRow] {
+        let cal = Calendar.current
+        var rows = usage
+        for p in payments {
+            let m = cal.dateInterval(of: .month, for: p.date)!.start
             var row = rows[m] ?? MonthRow(month: m)
             row.payments += p.amount
             if p.provider.localizedCaseInsensitiveContains("anthropic") { row.claudeCharges += p.amount }
@@ -4288,13 +4421,14 @@ final class ReportModel: ObservableObject {
         }
         // Plans are a current list with no start dates, so they only count toward this month;
         // earlier months show what was actually recorded.
-        let claudePlans = Spend.shared.subscriptions.filter { $0.name.localizedCaseInsensitiveContains("claude") }
+        let claudePlans = plans.filter { $0.name.localizedCaseInsensitiveContains("claude") }
             .map(\.monthly).reduce(0, +)
-        let now = monthOf(Date())
+        let total = plans.map(\.monthly).reduce(0, +)
+        let now = cal.dateInterval(of: .month, for: today)!.start
         if rows[now] == nil { rows[now] = MonthRow(month: now) }
         return rows.values.map { r -> MonthRow in
             var r = r
-            if r.month == now { r.plans = plans; r.claudePlans = claudePlans }
+            if r.month == now { r.plans = total; r.claudePlans = claudePlans }
             return r
         }.sorted { $0.month > $1.month }
     }
@@ -4879,15 +5013,53 @@ struct ReportView: View {
     // MARK: Money
 
     @ViewBuilder private var moneyTab: some View {
-        section("Budget · this month") {
-            BudgetCard(store: store)
-            Text("One budget for everything AI and tech, including Claude extra usage. You get a notification at 80% and 100% of it.")
-                .font(Theme.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        let months = model.moneyMonths
+        let index = model.moneyMonth.flatMap { months.firstIndex(of: $0) } ?? 0
+        let standings = months.map { budget.standing(for: $0, store: store, spend: spend, model: model) }
+        if !months.isEmpty {
+            let selected = standings[index]
+            let date = months[index]
+            let isCurrent = index == 0
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Button { model.stepMoneyMonth(by: 1) } label: { Image(systemName: "chevron.left") }
+                    .accessibilityLabel("Previous month").disabled(index == months.count - 1)
+                    .keyboardShortcut(tab == "money" ? KeyboardShortcut("[", modifiers: .command) : nil)
+                    SectionHeader(title: "Budget · " + monthName(date))
+                    Button { model.stepMoneyMonth(by: -1) } label: { Image(systemName: "chevron.right") }
+                    .accessibilityLabel("Next month").disabled(isCurrent)
+                    .keyboardShortcut(tab == "money" ? KeyboardShortcut("]", modifiers: .command) : nil)
+                    if !isCurrent {
+                        Button("This month") { model.moneyMonth = nil }
+                            .keyboardShortcut(tab == "money" ? KeyboardShortcut("0", modifiers: .command) : nil)
+                    }
+                }
+                .controlSize(.small).padding(.leading, 4)
+                VStack(alignment: .leading, spacing: 8) {
+                    BudgetCard(standing: selected)
+                    if isCurrent {
+                        Text("One budget for everything AI and tech, including Claude extra usage. You get a notification at 80% and 100% of it.")
+                            .font(Theme.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .card(padding: 14, radius: 16)
+            }
+            section("Revenue and spend by month") {
+                RevenueMonths(standings: standings, selectedMonth: date, select: model.selectMoneyMonth)
+            }
+            if isCurrent {
+                section("Plans", boxed: false) { PlansView(store: store) }
+            } else {
+                section("Plans · " + monthName(date)) {
+                    HistoricalPlans(month: date, book: budget.books[Fmt.monthKey(date)]) { model.moneyMonth = nil }
+                }
+            }
+            section("Expenses") { ExpensesView(month: date) }
         }
-        section("Revenue and spend by month") { RevenueMonths(store: store, months: model.months) }
-        section("Plans", boxed: false) { PlansView(store: store) }
-        section("Expenses") { ExpensesView() }
-        section("Value") { valueCard }
+        section("Value · this month") { valueCard }
+            .onChange(of: months) { _, updated in
+                if let selected = model.moneyMonth, !updated.contains(selected) { model.moneyMonth = nil }
+            }
     }
 
     /// Lean score up top; lifetime, months, apps, models, purchases and the coach behind disclosures.
@@ -5167,7 +5339,7 @@ struct ReportView: View {
     }
 
     private func monthName(_ d: Date) -> String {
-        let f = DateFormatter(); f.dateFormat = "MMMM yyyy"; return f.string(from: d)
+        d.formatted(.dateTime.month(.wide).year())
     }
 
     /// Only when plans are entered: without them "paid" leaves out the subscriptions and the ratio flatters.
@@ -5210,6 +5382,7 @@ enum ReportWindow {
 
     static func show(store: AccountStore) {
         if let w = window {
+            if !w.isVisible && !w.isMiniaturized { model?.moneyMonth = nil }
             model?.reload()
             AppWindows.present(w)
             return
@@ -5645,8 +5818,10 @@ final class Spend: ObservableObject {
 
 /// The expense ledger (Report › Money): actual charges, editable in place, plus the one CSV import.
 struct ExpensesView: View {
+    let month: Date
     @ObservedObject var spend = Spend.shared
     @ObservedObject var importer = SettingsWindow.state
+    @State private var allMonths = false
     @State private var showAll = false
     @State private var payDate = Date()
     @State private var payProvider = "OpenAI"
@@ -5677,11 +5852,17 @@ struct ExpensesView: View {
     }
 
     var body: some View {
+        let interval = Calendar.current.dateInterval(of: .month, for: month)!
+        let monthRows = spend.payments.filter { $0.date >= interval.start && $0.date < interval.end }
+        let rows = (allMonths ? spend.payments : monthRows).filter { filter == "all" || $0.isTech }
+        let isCurrent = Calendar.current.isDate(month, equalTo: Date(), toGranularity: .month)
+        let summaryTitle = isCurrent ? "This month" : month.formatted(.dateTime.month(.wide))
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Picker("", selection: $filter) {
                     Text("Tech & AI").tag("tech"); Text("All").tag("all")
                 }.pickerStyle(.segmented).frame(width: 150)
+                Toggle("All months", isOn: $allMonths).controlSize(.small)
                 Spacer()
                 Button("Import CSV…") { SettingsWindow.importCSV() }
                     .help("Any bank, card, YNAB or billing export, or a profit & loss summary. The format is detected; AI and tech vendors are categorised automatically.")
@@ -5689,14 +5870,21 @@ struct ExpensesView: View {
             Text("Actual charges, in the month they were charged. AI = models, credits and API; Tech = other software, hosting and hardware; Other is kept but left out of the budget. Click a field to edit it.")
                 .font(Theme.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let n = importer.note { Text(n).font(Theme.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-            let rows = spend.payments.filter { filter == "all" || $0.isTech }
             if rows.isEmpty {
                 HStack {
-                    Text("No charges yet. Import a bank or card CSV to fill the ledger.").font(Theme.body).foregroundStyle(.secondary)
-                    Button("Open Setup…") { SettingsWindow.show(setup: true) }.controlSize(.small)
+                    Text(spend.payments.isEmpty
+                         ? "No charges yet. Import a bank or card CSV to fill the ledger."
+                         : "No charges match this view.").font(Theme.body).foregroundStyle(.secondary)
+                    if spend.payments.isEmpty {
+                        Button("Open Setup…") { SettingsWindow.show(setup: true) }.controlSize(.small)
+                    }
                 }
             }
-            ForEach(rows.prefix(showAll ? 2000 : 10)) { pay in ledgerRow(pay) }
+            if !rows.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(rows.prefix(showAll ? 2000 : 10)) { pay in ledgerRow(pay) }
+                }
+            }
             if rows.count > 10 {
                 Button(showAll ? "Show fewer" : "Show all \(rows.count)") { showAll.toggle() }
                     .buttonStyle(.link).font(Theme.caption)
@@ -5715,10 +5903,15 @@ struct ExpensesView: View {
                 }
                 .disabled(payProvider.isEmpty || Double(payAmount.replacingOccurrences(of: "$", with: "")) == nil)
             }
-            let m = Date()
-            Text("This month: AI \(Fmt.money(spend.paid(inMonthOf: m, category: "AI"), "USD")) · Tech \(Fmt.money(spend.paid(inMonthOf: m, category: "Tech"), "USD")) · Other \(Fmt.money(spend.paid(inMonthOf: m, category: "Other"), "USD"))")
+            let totals = Spend.categories.map { category in
+                let total = monthRows.filter { $0.category == category }.reduce(0) { $0 + $1.amount }
+                return category + " " + (monthRows.isEmpty && !isCurrent ? "–" : Fmt.money(total, "USD"))
+            }
+            Text(summaryTitle + ": " + totals.joined(separator: " · ")
+                 + (monthRows.isEmpty && !isCurrent ? " (no ledger rows)" : ""))
                 .font(Theme.caption.weight(.medium)).foregroundStyle(.secondary)
         }
+        .onChange(of: month) { _, _ in showAll = false }
     }
 }
 
@@ -8815,11 +9008,42 @@ enum AppWindows {
 final class Budget: ObservableObject {
     static let shared = Budget()
     static let file = History.dir.appendingPathComponent("revenue.json")
+    private static let booksFile = History.dir.appendingPathComponent("money-months.json")
+
+    struct PlanLine: Codable, Equatable {
+        let name: String
+        let account: String?
+        let plan: String?
+        let monthly: Double
+
+        init(_ sub: Subscription) {
+            // Plan names can be typed by hand. Keep the display label, never a pasted email or card number.
+            func label(_ value: String) -> String {
+                value.replacingOccurrences(of: #"[^\s<>(),;:]+@[^\s<>(),;:]+"#, with: "[private]", options: .regularExpression)
+                    .replacingOccurrences(of: #"(?<![0-9])(?:[0-9][ -]?){12,18}[0-9](?![0-9])"#, with: "[private]", options: .regularExpression)
+            }
+            name = label(sub.name)
+            account = sub.account.map(label)
+            plan = sub.plan.map(label)
+            monthly = sub.monthly
+        }
+    }
+    struct MonthBook: Codable {
+        var ceiling: Double
+        var plans: [PlanLine]
+        var updated: Date
+    }
+    @Published private(set) var books: [String: MonthBook] = [:]
+    private var bookWatcher: AnyCancellable?
+    private var pendingBookSave: DispatchWorkItem?
+    private var booksDirty = false
+    private var booksReadable = true
     /// The one monthly budget. Mirrored to `extraBudget`, which bin/phone-feed still reads.
     @Published var ceiling: Double {
         didSet {
             UserDefaults.standard.set(ceiling, forKey: "spendCeiling")
             UserDefaults.standard.set(ceiling, forKey: "extraBudget")
+            recordCurrentBook(Spend.shared.subscriptions)
         }
     }
     @Published var revenue: [String: Double] {
@@ -8840,7 +9064,53 @@ final class Budget: ObservableObject {
         }
         ceiling = d.object(forKey: "spendCeiling") == nil ? 1000 : d.double(forKey: "spendCeiling")
         if let data = try? Data(contentsOf: Self.file), let r = try? JSONDecoder().decode([String: Double].self, from: data) { revenue = r } else { revenue = [:] }
+        if FileManager.default.fileExists(atPath: Self.booksFile.path) {
+            do {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                books = try decoder.decode([String: MonthBook].self, from: Data(contentsOf: Self.booksFile))
+            } catch {
+                booksReadable = false // Preserve a historical file that couldn't be read.
+                NSLog("Could not read money-months.json: %@", error.localizedDescription)
+            }
+        }
         d.set(ceiling, forKey: "extraBudget")
+    }
+    func startMonthBooks() {
+        guard bookWatcher == nil else { return }
+        // @Published delivers the existing list immediately and each edit thereafter.
+        bookWatcher = Spend.shared.$subscriptions.sink { [weak self] in self?.recordCurrentBook($0) }
+    }
+    func checkMonthBook() {
+        if books[Fmt.monthKey(Date())] == nil { recordCurrentBook(Spend.shared.subscriptions) }
+        if booksDirty && pendingBookSave == nil { flushBooks() }
+    }
+    private func recordCurrentBook(_ subscriptions: [Subscription]) {
+        guard booksReadable else { return }
+        let now = Date(), lines = subscriptions.map(PlanLine.init)
+        let key = Fmt.monthKey(now)
+        guard books[key]?.ceiling != ceiling || books[key]?.plans != lines else { return }
+        books[key] = MonthBook(ceiling: ceiling, plans: lines, updated: now)
+        booksDirty = true
+        pendingBookSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.flushBooks() }
+        pendingBookSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+    func flushBooks() {
+        pendingBookSave?.cancel()
+        pendingBookSave = nil
+        guard booksDirty else { return }
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try FileManager.default.createDirectory(at: History.dir, withIntermediateDirectories: true)
+            try encoder.encode(books).write(to: Self.booksFile, options: .atomic)
+            booksDirty = false
+        } catch {
+            NSLog("Could not save money-months.json: %@", error.localizedDescription)
+        }
     }
     func revenue(for month: Date) -> Double? { revenue[Fmt.monthKey(month)] }
 
@@ -8886,22 +9156,54 @@ final class Budget: ObservableObject {
         var ceiling: Double
         var revenue: Double?
         var day: Int, daysInMonth: Int
+        var manager: Double = 0
+        var extraBy: [String: Double] = [:]
+        var lastReadingBy: [String: Date] = [:]
+        var spentRecorded = true, ceilingRecorded = true, plansRecorded = true
+        var extraRecorded = true, apiRecorded = true, ledgerRecorded = true
         var left: Double { ceiling - spent }
         var daysLeft: Int { max(0, daysInMonth - day) }
         var maxPerDay: Double? { daysLeft > 0 && left > 0 ? left / Double(daysLeft) : nil }
         var perDaySoFar: Double { spent / Double(max(day, 1)) }
-        var shareOfRevenue: Double? { revenue.map { $0 > 0 ? spent / $0 : nil } ?? nil }
+        var shareOfRevenue: Double? { spentRecorded ? revenue.flatMap { $0 > 0 ? spent / $0 : nil } : nil }
     }
 
     func standing(store: AccountStore, spend: Spend = .shared) -> Standing {
+        standing(for: Date(), store: store, spend: spend, model: nil)
+    }
+
+    func standing(for month: Date, store: AccountStore, spend: Spend = .shared, model: ReportModel?) -> Standing {
         let cal = Calendar.current, now = Date()
+        let start = cal.dateInterval(of: .month, for: month)!.start
+        if !cal.isDate(start, equalTo: now, toGranularity: .month) {
+            return model?.pastStanding(start) ?? Self.closedMonth(start, usage: nil, payments: [], managerCost: 0,
+                                                                 book: books[Fmt.monthKey(start)], revenue: revenue(for: start))
+        }
         let extra = store.extraThisMonth
         let api = spend.apiTotal
         let plans = spend.subscriptionTotal
         let ai = spend.paid(inMonthOf: now, category: "AI"), tech = spend.paid(inMonthOf: now, category: "Tech")
-        return Standing(month: now, spent: extra + api + plans + ai + tech, ai: ai, tech: tech, plans: plans, extra: extra, api: api,
+        return Standing(month: start, spent: extra + api + plans + ai + tech, ai: ai, tech: tech, plans: plans, extra: extra, api: api,
                         ceiling: ceiling, revenue: revenue(for: now),
-                        day: cal.component(.day, from: now), daysInMonth: cal.range(of: .day, in: .month, for: now)?.count ?? 30)
+                        day: cal.component(.day, from: now), daysInMonth: cal.range(of: .day, in: .month, for: now)?.count ?? 30,
+                        manager: Manager.shared.costThisMonth)
+    }
+
+    static func closedMonth(_ month: Date, usage: ReportModel.MonthRow?, payments: [Spend.Payment],
+                            managerCost: Double, book: MonthBook?, revenue: Double?) -> Standing {
+        let extra = usage?.extra ?? 0, api = usage?.api ?? 0
+        let ai = payments.filter { $0.category == "AI" }.reduce(0) { $0 + $1.amount }
+        let tech = payments.filter { $0.category == "Tech" }.reduce(0) { $0 + $1.amount }
+        let plans = book?.plans.reduce(0) { $0 + $1.monthly } ?? 0
+        let extraBy = usage?.extraBy ?? [:]
+        let hasAPI = usage?.apiRecorded == true
+        let hasSpend = !extraBy.isEmpty || hasAPI || !payments.isEmpty || book != nil || managerCost > 0
+        let days = Calendar.current.range(of: .day, in: .month, for: month)?.count ?? 30
+        return Standing(month: month, spent: extra + api + ai + tech + plans + managerCost, ai: ai, tech: tech, plans: plans,
+                        extra: extra, api: api, ceiling: book?.ceiling ?? 0, revenue: revenue, day: days, daysInMonth: days,
+                        manager: managerCost, extraBy: extraBy, lastReadingBy: usage?.lastReadingBy ?? [:],
+                        spentRecorded: hasSpend, ceilingRecorded: book != nil, plansRecorded: book != nil,
+                        extraRecorded: !extraBy.isEmpty, apiRecorded: hasAPI, ledgerRecorded: !payments.isEmpty)
     }
 }
 
@@ -9146,6 +9448,25 @@ final class Manager: ObservableObject {
         var inputTokens = 0, outputTokens = 0
         var cost = 0.0
         var id: Date { date }
+
+        /// Manager prose can quote the private budget even when the exported budget has no income fields.
+        func sharedStatus(dateFormatter: ISO8601DateFormatter) -> [String: Any] {
+            func shareable(_ text: String) -> Bool {
+                !text.localizedCaseInsensitiveContains("revenue") && !text.localizedCaseInsensitiveContains("income")
+            }
+            var fields: [String: Any] = ["date": dateFormatter.string(from: date), "model": model, "cost": cost]
+            for (key, text) in [("headline", headline), ("brief", brief), ("budgetMove", budgetMove)] where shareable(text) {
+                fields[key] = text
+            }
+            fields["nextActions"] = nextActions.filter(shareable)
+            fields["promptTips"] = promptTips.filter(shareable)
+            fields["workflow"] = workflow.filter(shareable)
+            fields["findings"] = findings.compactMap { finding -> [String: String]? in
+                let entry = ["session": finding.session, "project": finding.project, "waste": finding.waste, "fix": finding.fix]
+                return entry.values.allSatisfy(shareable) ? entry : nil
+            }
+            return fields
+        }
     }
     struct Run: Codable { var date: Date; var model: String; var input: Int; var output: Int; var cost: Double }
 
@@ -9199,8 +9520,9 @@ final class Manager: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: "managerHour"); objectWillChange.send() }
     }
     /// Spend on the manager itself this month, from its own usage figures at API list prices.
-    var costThisMonth: Double {
-        runs.filter { Calendar.current.isDate($0.date, equalTo: Date(), toGranularity: .month) }.map(\.cost).reduce(0, +)
+    var costThisMonth: Double { cost(inMonthOf: Date()) }
+    func cost(inMonthOf month: Date) -> Double {
+        runs.filter { Calendar.current.isDate($0.date, equalTo: month, toGranularity: .month) }.reduce(0) { $0 + $1.cost }
     }
 
     private init() {
@@ -9450,80 +9772,117 @@ final class Manager: ObservableObject {
 /// This month against the ceiling, with revenue the user enters. Everything measured; the only
 /// arithmetic is what's left divided by the days left.
 struct BudgetCard: View {
-    @ObservedObject var store: AccountStore
-    @ObservedObject var budget = Budget.shared
-    @ObservedObject var spend = Spend.shared
+    let standing: Budget.Standing
+    @ObservedObject private var budget = Budget.shared
+
+    private var isCurrent: Bool { Calendar.current.isDate(standing.month, equalTo: Date(), toGranularity: .month) }
+    private var readingDetails: String {
+        standing.extraBy.keys.sorted().map { account in
+            let amount = Fmt.money(standing.extraBy[account] ?? 0, "USD")
+            let date = standing.lastReadingBy[account].map { " · last reading \($0.formatted(.dateTime.month(.abbreviated).day()))" } ?? ""
+            return "\(account): \(amount)\(date)"
+        }.joined(separator: "\n")
+    }
 
     var body: some View {
-        let s = budget.standing(store: store)
+        let s = standing
+        let monthName = s.month.formatted(.dateTime.month(.wide))
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Spent this month").font(Theme.body).foregroundStyle(.secondary)
-                    Text(Fmt.money(s.spent.rounded(), "USD")).font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(s.spent > s.ceiling ? Theme.alert : Color.primary)
+                    Text(isCurrent ? "Spent this month" : "Spent in \(monthName)").font(Theme.body).foregroundStyle(.secondary)
+                    Text(s.spentRecorded ? Fmt.money(s.spent.rounded(), "USD") : "–")
+                        .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(!s.spentRecorded ? .secondary : (s.ceilingRecorded && s.spent > s.ceiling ? Theme.alert : .primary))
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Ceiling").font(Theme.body).foregroundStyle(.secondary)
-                    HStack(spacing: 4) {
-                        Text("$").font(Theme.bigNumber)
-                        TextField("1000", value: $budget.ceiling, format: .number.precision(.fractionLength(0)))
-                            .textFieldStyle(.plain).font(Theme.bigNumber).frame(width: 84)
+                    if isCurrent {
+                        HStack(spacing: 4) {
+                            Text("$").font(Theme.bigNumber)
+                            TextField("1000", value: $budget.ceiling, format: .number.precision(.fractionLength(0)))
+                                .textFieldStyle(.plain).font(Theme.bigNumber).frame(width: 84)
+                        }
+                    } else if s.ceilingRecorded {
+                        Text(Fmt.money(s.ceiling.rounded(), "USD")).font(Theme.bigNumber)
+                    } else {
+                        Text("–").font(Theme.bigNumber).foregroundStyle(.secondary)
+                        Text("not recorded").font(Theme.caption).foregroundStyle(.secondary)
                     }
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Revenue · \(monthName(s.month))").font(Theme.body).foregroundStyle(.secondary)
+                    Text("Revenue · \(s.month.formatted(.dateTime.month(.abbreviated)))").font(Theme.body).foregroundStyle(.secondary)
                     HStack(spacing: 4) {
                         RevenueField(month: s.month, font: Theme.bigNumber, width: 120)
+                            .id(Fmt.monthKey(s.month))
                     }
                 }
                 Spacer()
             }
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.1))
-                Capsule().fill(s.spent > s.ceiling ? Theme.alert : (s.spent > s.ceiling * 0.8 ? Theme.warn : Color.primary.opacity(0.75)))
-                    .frame(width: max(4, min(1, s.spent / max(s.ceiling, 1)) * 520))
-                Rectangle().fill(Color.primary.opacity(0.35)).frame(width: 1.5, height: 14)
-                    .offset(x: 520 * CGFloat(Double(s.day) / Double(max(s.daysInMonth, 1))))
-            }
-            .frame(width: 520, height: 8)
-            .help("Bar: spend against the ceiling. Tick: how far through the month today is.")
-            HStack(spacing: 14) {
-                if s.left >= 0 {
-                    Text("\(Fmt.money(s.left.rounded(), "USD")) left · \(s.daysLeft) days to go" + (s.maxPerDay.map { " · at most \(Fmt.money($0.rounded(), "USD"))/day to stay under" } ?? ""))
-                } else {
-                    Text("\(Fmt.money((-s.left).rounded(), "USD")) over the ceiling with \(s.daysLeft) days to go").foregroundStyle(Theme.alert)
+            if s.ceilingRecorded && s.spentRecorded {
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.1))
+                    Capsule().fill(s.spent > s.ceiling ? Theme.alert : (s.spent > s.ceiling * 0.8 ? Theme.warn : Color.primary.opacity(0.75)))
+                        .frame(width: max(4, min(1, s.spent / max(s.ceiling, 1)) * 520))
+                    if isCurrent {
+                        Rectangle().fill(Color.primary.opacity(0.35)).frame(width: 1.5, height: 14)
+                            .offset(x: 520 * CGFloat(Double(s.day) / Double(max(s.daysInMonth, 1))))
+                    }
                 }
-                Text("Averaging \(Fmt.money(s.perDaySoFar.rounded(), "USD"))/day so far").foregroundStyle(.secondary)
-                if let r = s.revenue, r > 0 {
-                    Text("\(Int((s.spent / r * 100).rounded()))% of revenue").foregroundStyle(s.spent > r ? Theme.alert : .secondary)
-                }
+                .frame(width: 520, height: 8)
+                .help(isCurrent ? "Bar: spend against the ceiling. Tick: how far through the month today is." : "Recorded spend against this month’s closing ceiling.")
             }
-            .font(Theme.body)
+            if s.spentRecorded {
+                HStack(spacing: 14) {
+                    if isCurrent {
+                        if s.left >= 0 {
+                            Text("\(Fmt.money(s.left.rounded(), "USD")) left · \(s.daysLeft) days to go" + (s.maxPerDay.map { " · at most \(Fmt.money($0.rounded(), "USD"))/day to stay under" } ?? ""))
+                        } else {
+                            Text("\(Fmt.money((-s.left).rounded(), "USD")) over the ceiling with \(s.daysLeft) days to go").foregroundStyle(Theme.alert)
+                        }
+                        Text("Averaging \(Fmt.money(s.perDaySoFar.rounded(), "USD"))/day so far").foregroundStyle(.secondary)
+                    } else {
+                        if s.ceilingRecorded {
+                            Text("\(Fmt.money(abs(s.left).rounded(), "USD")) \(s.left < 0 ? "over" : "under") the ceiling")
+                                .foregroundStyle(s.left < 0 ? Theme.alert : .primary)
+                        }
+                        Text("Averaged \(Fmt.money(s.perDaySoFar.rounded(), "USD"))/day over \(s.daysInMonth) days").foregroundStyle(.secondary)
+                    }
+                    if let r = s.revenue, r > 0 {
+                        Text("\(Int((s.spent / r * 100).rounded()))% of revenue").foregroundStyle(s.spent > r ? Theme.alert : .secondary)
+                    }
+                }
+                .font(Theme.body)
+            }
             HStack(spacing: 10) {
-                part("Claude extra", s.extra)
-                part("Plans", s.plans, note: s.plans == 0 ? "not entered" : nil)
-                part("API keys", s.api)
-                part("AI charges", s.ai)
-                part("Other tech", s.tech)
-                if Manager.shared.costThisMonth > 0 { part("Manager", Manager.shared.costThisMonth) }
+                if isCurrent || s.extraBy.isEmpty {
+                    part("Claude extra", s.extra, recorded: s.extraRecorded)
+                } else {
+                    part("Claude extra", s.extra, recorded: s.extraRecorded).help(readingDetails)
+                }
+                part("Plans", s.plans, recorded: s.plansRecorded, note: isCurrent && s.plans == 0 ? "not entered" : nil)
+                part("API keys", s.api, recorded: s.apiRecorded)
+                part("AI charges", s.ai, recorded: s.ledgerRecorded)
+                part("Other tech", s.tech, recorded: s.ledgerRecorded)
+                if s.manager > 0 { part("Manager", s.manager) }
             }
             if s.extra >= 200 {
-                Label("Claude extra usage this month (\(Fmt.money(s.extra.rounded(), "USD"))) is \(String(format: "%.1f", s.extra / 200))× a Max 20x seat at its $200 list price.", systemImage: "exclamationmark.triangle")
+                Label("Claude extra usage \(isCurrent ? "this month" : "in \(monthName)") (\(Fmt.money(s.extra.rounded(), "USD"))) \(isCurrent ? "is" : "was") \(String(format: "%.1f", s.extra / 200))× a Max 20x seat at its $200 list price.", systemImage: "exclamationmark.triangle")
                     .font(Theme.body).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
             }
-            Text("Measured: Claude extra usage, API spend from connected keys, your plans, and AI + Tech charges in the ledger. Ledger rows marked Other are left out.")
+            Text(isCurrent ? "Measured: Claude extra usage, API spend from connected keys, your plans, and AI + Tech charges in the ledger. Ledger rows marked Other are left out." : "Measured from saved readings. Plans and ceiling are recorded from Dec 2026 on.")
                 .font(Theme.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private func part(_ label: String, _ v: Double, note: String? = nil) -> some View {
+    private func part(_ label: String, _ v: Double, recorded: Bool = true, note: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(Fmt.money(v.rounded(), "USD")).font(.system(size: 12, weight: .semibold).monospacedDigit())
-            Text(note.map { "\(label) · \($0)" } ?? label).font(.system(size: 9)).foregroundStyle(note == nil ? Color.secondary : Theme.warn)
+            Text(recorded ? Fmt.money(v.rounded(), "USD") : "–").font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(recorded ? Color.primary : .secondary)
+            Text(recorded ? (note.map { "\(label) · \($0)" } ?? label) : "\(label) · not recorded")
+                .font(.system(size: 9)).foregroundStyle(recorded && note != nil ? Theme.warn : .secondary)
         }
     }
-    private func monthName(_ d: Date) -> String { let f = DateFormatter(); f.dateFormat = "MMM"; return f.string(from: d) }
 }
 
 /// Revenue for one month, typed right on the page. Saves on Return and when the field loses focus.
@@ -9547,6 +9906,7 @@ struct RevenueField: View {
             .focused($focused)
             .onSubmit(save)
             .onChange(of: focused) { _, now in if now { text = stored } else { save() } }
+            .onDisappear { if focused { save() } }
             .onAppear { text = shown }
             .onChange(of: shown) { _, v in if !focused { text = v } }
             .help("Type this month's revenue in dollars and press Return. Empty clears it.")
@@ -9560,36 +9920,13 @@ struct RevenueField: View {
     }
 }
 
-/// Month over month: revenue (entered or imported), what AI and tech cost, and what's left. Real data only:
-/// a month with no revenue says so, and plans count only from this month (they have no start dates).
+/// The table and Budget card display the same month standings. Only the revenue cell is editable.
 struct RevenueMonths: View {
-    @ObservedObject var store: AccountStore
-    let months: [ReportModel.MonthRow]
-    @ObservedObject private var budget = Budget.shared
-    @ObservedObject private var spend = Spend.shared
-
-    private struct Row: Identifiable { let month: Date; let revenue: Double?; let spent: Double?; var id: Date { month } }
-
-    private var rows: [Row] {
-        let cal = Calendar.current
-        func monthOf(_ d: Date) -> Date { cal.date(from: cal.dateComponents([.year, .month], from: d)) ?? d }
-        let now = monthOf(Date())
-        let kf = DateFormatter(); kf.dateFormat = "yyyy-MM"
-        var all = Set(months.map(\.month))
-        for k in budget.revenue.keys { if let d = kf.date(from: k) { all.insert(monthOf(d)) } }
-        all.insert(now)
-        let st = budget.standing(store: store)
-        return all.sorted(by: >).prefix(12).map { m in
-            if m == now { return Row(month: m, revenue: st.revenue, spent: st.spent) }
-            let r = months.first { $0.month == m }
-            let ledger = spend.paid(inMonthOf: m, category: "AI") + spend.paid(inMonthOf: m, category: "Tech")
-            // No usage history or ledger rows that month: spend wasn't tracked yet, so it shows "–", not $0.
-            return Row(month: m, revenue: budget.revenue(for: m), spent: r == nil && ledger == 0 ? nil : (r?.extra ?? 0) + (r?.api ?? 0) + ledger)
-        }
-    }
+    let standings: [Budget.Standing]
+    let selectedMonth: Date
+    let select: (Date) -> Void
 
     var body: some View {
-        let mf: DateFormatter = { let f = DateFormatter(); f.dateFormat = "MMM yyyy"; return f }()
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Month").frame(width: 90, alignment: .leading)
@@ -9600,23 +9937,78 @@ struct RevenueMonths: View {
                 Spacer()
             }
             .font(Theme.caption).foregroundStyle(.secondary)
-            ForEach(rows) { r in
-                HStack {
-                    Text(mf.string(from: r.month)).frame(width: 90, alignment: .leading)
-                    RevenueField(month: r.month, width: 110, alignment: .trailing)
-                    Text(r.spent.map { Fmt.money($0.rounded(), "USD") } ?? "–").frame(width: 100, alignment: .trailing)
-                        .foregroundStyle(r.spent == nil ? .secondary : .primary)
-                    let left: Double? = r.revenue.flatMap { rev in r.spent.map { rev - $0 } }
-                    Text(left.map { Fmt.money($0.rounded(), "USD") } ?? "–").frame(width: 100, alignment: .trailing)
-                        .foregroundStyle((left ?? 0) < 0 ? Theme.alert : .primary)
-                    Text(r.revenue.flatMap { rev in r.spent.flatMap { rev > 0 ? "\(Int(($0 / rev * 100).rounded()))%" : nil } } ?? "–").frame(width: 60, alignment: .trailing)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .font(Theme.body.monospacedDigit())
-            }
-            Text("Revenue is what you enter or import. A dash under AI + tech means spend wasn't tracked yet that month. AI + tech is Claude extra usage, API spend and AI or Tech ledger charges; plans count from this month only, since they have no start dates. Share is AI + tech as a part of revenue.")
+            ForEach(standings, id: \.month) { row($0) }
+            Text("Revenue is what you enter or import. A dash under AI + tech means spend wasn't tracked yet that month. AI + tech includes Claude extra usage, API spend and AI or Tech ledger charges. Past totals also include recorded Manager costs. Plans count from the month they were first recorded. Share is AI + tech as a part of revenue.")
                 .font(Theme.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func row(_ s: Budget.Standing) -> some View {
+        let selected = Calendar.current.isDate(s.month, equalTo: selectedMonth, toGranularity: .month)
+        let left = s.spentRecorded ? s.revenue.map { $0 - s.spent } : nil
+        return HStack {
+            monthButton(s.month) {
+                Text(s.month, format: .dateTime.month(.abbreviated).year()).frame(width: 90, alignment: .leading)
+            }
+            RevenueField(month: s.month, width: 110, alignment: .trailing)
+            monthButton(s.month) {
+                HStack {
+                    Text(s.spentRecorded ? Fmt.money(s.spent.rounded(), "USD") : "–").frame(width: 100, alignment: .trailing)
+                        .foregroundStyle(s.spentRecorded ? Color.primary : .secondary)
+                    Text(left.map { Fmt.money($0.rounded(), "USD") } ?? "–").frame(width: 100, alignment: .trailing)
+                        .foregroundStyle(left.map { $0 < 0 ? Theme.alert : Color.primary } ?? .secondary)
+                    Text(s.spentRecorded ? (s.shareOfRevenue.map { "\(Int(($0 * 100).rounded()))%" } ?? "–") : "–")
+                        .frame(width: 60, alignment: .trailing).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+        }
+        .font(Theme.body.monospacedDigit())
+        .background { if selected { RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)) } }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func monthButton<Label: View>(_ month: Date, @ViewBuilder label: () -> Label) -> some View {
+        Button { select(month) } label: { label().contentShape(Rectangle()) }
+            .buttonStyle(.plain)
+            .onHover { inside in
+                if inside { NSCursor.pointingHand.set() } else if NSCursor.current == .pointingHand { NSCursor.arrow.set() }
+            }
+            .accessibilityHint("Show this month in Money")
+    }
+}
+
+struct HistoricalPlans: View {
+    let month: Date
+    let book: Budget.MonthBook?
+    let returnToCurrent: () -> Void
+
+    var body: some View {
+        if let book {
+            VStack(alignment: .leading, spacing: 6) {
+                if book.plans.isEmpty { Text("No plans recorded for this month.").foregroundStyle(.secondary) }
+                ForEach(book.plans.indices, id: \.self) { i in
+                    let line = book.plans[i]
+                    HStack {
+                        Text(line.name)
+                        if let plan = line.plan, !plan.isEmpty { Text(plan).foregroundStyle(.secondary) }
+                        Spacer()
+                        Text(Fmt.money(line.monthly, "USD") + "/mo").monospacedDigit()
+                    }
+                }
+                HStack {
+                    Text("Total")
+                    Spacer()
+                    Text(Fmt.money(book.plans.reduce(0) { $0 + $1.monthly }, "USD") + "/mo").monospacedDigit()
+                }.fontWeight(.semibold)
+            }
+            .font(Theme.body)
+        } else {
+            HStack(spacing: 8) {
+                Text(Fmt.monthKey(month) < "2026-12" ? "Plans weren't recorded before December 2026." : "Plans weren’t recorded for this month.")
+                    .font(Theme.body).foregroundStyle(.secondary)
+                Button("This month", action: returnToCurrent).controlSize(.small)
+            }
         }
     }
 }
@@ -11577,6 +11969,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        Budget.shared.flushBooks()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard FileManager.default.fileExists(atPath: Paths.claudeApp.path) else {
             showAlert("Claude isn't installed", "Install the Claude desktop app in /Applications first: claude.ai/download")
@@ -11591,6 +11987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         store = AccountStore()
+        Budget.shared.startMonthBooks()
         SettingsWindow.store = store
         // First run only: open Setup. Someone updating (usage history already on disk) is already set up.
         if UserDefaults.standard.object(forKey: "setup.seen") == nil {
@@ -11635,6 +12032,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if what == "board" { OrchestratorWindow.show(view: "board"); return }
             if what.hasPrefix("requests:") { OrchestratorWindow.show(view: "board", folder: String(what.dropFirst(9))); return }
             if what == "panel.close" { self.menuBar.close(); return }
+            // "one.toggle:<group key>" folds or opens a sidebar group, "one.search:<text>" fills the search (screenshot checks).
+            if what.hasPrefix("one.toggle:") {
+                let k = String(what.dropFirst(11)); let m = OneModel.shared
+                if m.collapsed.contains(k) { m.collapsed.remove(k) } else { m.collapsed.insert(k) }
+                return
+            }
+            if what.hasPrefix("one.search:") { OneModel.shared.search = String(what.dropFirst(11)); return }
+            if what.hasPrefix("one.session:") { OneModel.shared.selection = .session(String(what.dropFirst(12))); return }
             // "strip.peek" / "strip.peek:<tile id>": open the strip's focus card for 4 s (screenshot checks; the shell can't hover).
             // "strip.layout:auto|horizontal|vertical": same as Settings › Strip layout.
             if what.hasPrefix("strip.morphdemo:") {
@@ -11860,7 +12265,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+#if !MONEY_HISTORY_TEST
 @main
+#endif
 struct BurnRateApp {
     static let delegate = AppDelegate()
 

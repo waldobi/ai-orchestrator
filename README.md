@@ -69,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/waldobi/ai-orchestrator/main/instal
 
 If you'd rather read the script first, clone the repo and run `./install.command` yourself.
 
-The installer compiles the six Swift files with `swiftc`, which takes a few minutes. It installs
+The installer compiles the seven Swift files with `swiftc`, which takes a few minutes. It installs
 `~/Applications/AI Orchestrator.app` and opens it. It won't overwrite a different app that already sits at that path.
 Set `AIO_APP_PATH` to install somewhere else.
 
@@ -83,7 +83,7 @@ scripts/demo.sh stop   # quit it
 For a quick compile check without installing:
 
 ```bash
-swiftc -parse-as-library -target arm64-apple-macos14.0 -o /tmp/aio AIOrchestrator.swift Orchestrator.swift T3.swift Board.swift Hub.swift OneWindow.swift
+swiftc -parse-as-library -target arm64-apple-macos14.0 -o /tmp/aio AIOrchestrator.swift Orchestrator.swift T3.swift Board.swift Hub.swift OneWindow.swift Workspace.swift
 ```
 
 ## Connecting your accounts
@@ -170,7 +170,7 @@ backing that file up, and leaves an existing status line alone. For a second Cla
 | `AIOrchestrator.swift` | Accounts, usage reading, menu bar, strip, report and settings windows, spend and ledger |
 | `Orchestrator.swift` | Request window and plan, build and review steps across tools |
 | `T3.swift` | WebSocket client for the local T3 Code server |
-| `Hub.swift`, `Board.swift`, `OneWindow.swift` | Router, overview board and the combined window |
+| `Hub.swift`, `Board.swift`, `OneWindow.swift`, `Workspace.swift` | Router, overview board, the combined window and the Claude Code, Codex and GitHub work it lists |
 | `bin/` | `ai-route`, `idea`, `orch`, `phone-feed` |
 | `iPhone/` | Companion app and widget |
 | `handoff-kit/` | `/handoff`, `/pickup`, `/handoff-all`, their hooks and installer |
