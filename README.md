@@ -29,13 +29,18 @@ no server, no sign-up, no telemetry.
    plans with one tool, builds with another and reviews with a third. It always picks the account whose limit resets
    soonest, so unused plan time isn't wasted. Each step runs in its own git worktree, risky commands like `git push`
    or `sudo` are blocked, and nothing lands in your branch until you press Merge.
+6. **It keeps all your work in one window.** The AI Orchestrator window lists your Claude Code sessions from every
+   Claude profile, your Codex threads, and (with the `gh` CLI signed in) your GitHub repos and open pull requests,
+   grouped by project. Sessions that need you or are ready for review sit at the top. Every clone and worktree of a
+   repo counts as one project. It only reads these; it never writes to a Claude, Codex or git folder.
 
 ![The desktop strip: one tile per account, draggable anywhere on screen](docs/images/strip.png)
 
 ### Also included
 
 - **Spend tracking (optional).** Import a bank or card CSV, or add admin API keys, to see what each AI tool costs you
-  per month and per repo against a budget.
+  per month and per repo against a budget. Pick any past month in Money to see what was spent, what was left and
+  which plans you paid for. Plans are recorded month by month from the day you install.
 - **CLI helpers.** `ai-route` sends a job to the tool with the most room, `idea` adds to a backlog and `orch` opens
   the request window.
 - **Handoff kit for Claude Code.** `/handoff` and `/pickup` move work between accounts when one runs low. See below.
@@ -53,6 +58,8 @@ no server, no sign-up, no telemetry.
   - Cursor CLI (`cursor-agent`)
 - Optional: [T3 Code](https://github.com/pingdotgg/t3code) (`npm i -g t3`, then `t3 service install`). The request
   engine uses it when it's running. See [Built on](#built-on).
+- Optional: the [GitHub CLI](https://cli.github.com) (`gh auth login`), so the window can list your repos and open pull
+  requests.
 
 ## Install (one command)
 
@@ -86,13 +93,19 @@ For a quick compile check without installing:
 swiftc -parse-as-library -target arm64-apple-macos14.0 -o /tmp/aio AIOrchestrator.swift Orchestrator.swift T3.swift Board.swift Hub.swift OneWindow.swift Workspace.swift
 ```
 
+To run the monthly spend history checks:
+
+```bash
+swiftc -D MONEY_HISTORY_TEST -parse-as-library -o /tmp/aio-tests AIOrchestrator.swift Orchestrator.swift T3.swift Board.swift Hub.swift OneWindow.swift Workspace.swift tests/MoneyHistoryTests.swift && /tmp/aio-tests
+```
+
 ## Connecting your accounts
 
 AI Orchestrator finds accounts on its own:
 
 | Tool | How it's found |
 |---|---|
-| Claude (desktop) | Your normal Claude profile, plus any extra Claude profiles you've made. Usage comes from your signed-in session. macOS asks once for "Claude Safe Storage"; click Always Allow. |
+| Claude (desktop) | Your normal Claude profile, plus any extra Claude profiles you've made. Usage comes from your signed-in session. macOS asks once for "Claude Safe Storage"; click Always Allow. If an account shows "not signed in", click **Sign in** on it: a small window opens where you sign in to claude.ai once (Google and Apple sign-in work too), and it stays signed in. |
 | Claude Code CLI | `~/.claude`, plus any `~/.claude-<name>` folder that has a `.claude.json`. Run `CLAUDE_CONFIG_DIR=~/.claude-work claude` once to add a second login. |
 | Codex | `~/.codex` and any extra Codex homes you add in Settings. |
 | Cursor | `cursor-agent` on your PATH. |
@@ -114,7 +127,8 @@ under the service `local.ai-orchestrator`. They never go into files.
 
 Everything stays on your Mac:
 
-- `~/Library/Application Support/local.ai-orchestrator/`: usage history, token totals, the ledger, requests and `status.json`
+- `~/Library/Application Support/local.ai-orchestrator/`: usage history, token totals, the ledger, monthly plan records
+  (`money-months.json`), requests and `status.json`
 - `~/Library/Caches/local.ai-orchestrator/`: parsed transcript cache
 - UserDefaults domain `local.ai-orchestrator`: names, layout and preferences
 - Keychain service `local.ai-orchestrator`: optional API keys you add
@@ -125,7 +139,8 @@ To remove the app, quit it from its menu, then delete the app and those folders.
 
 The app and installer never quit, change or delete Claude, Codex or Cursor, their profiles, or your folders. The
 request engine refuses `sudo`, `kill`, `pkill`, `killall`, `osascript … quit`, `git push` and keychain dumps inside
-agent runs. Every edit happens in a separate worktree until you merge it.
+agent runs. Every edit happens in a separate worktree until you merge it. The work list in the window only reads
+Claude's and Codex's session files (the Codex database is opened read-only) and asks `gh` for your repos.
 
 ## iPhone companion (optional)
 
@@ -176,6 +191,8 @@ backing that file up, and leaves an existing status line alone. For a second Cla
 | `handoff-kit/` | `/handoff`, `/pickup`, `/handoff-all`, their hooks and installer |
 | `install.sh` | One-line installer (clone or update, then `install.command`) |
 | `scripts/demo.sh` | Demo mode with made-up data |
+| `tests/MoneyHistoryTests.swift` | Checks for the monthly spend history (see Install) |
+| `icon/` | The app icon |
 | `docs/images/` | Screenshots (demo data) |
 
 ## Built on
